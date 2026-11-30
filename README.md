@@ -262,6 +262,17 @@ Excluded packages are not uploaded, not carried over from the bucket, and
 not listed in the new index. Their files already in the bucket are kept.
 Repeat `--exclude` to give several patterns.
 
+`--exclude-from FILE` reads the patterns from a file, one per line. Lines
+are globs matched against the whole package name (`BSgenome.*`), or regexes
+when they start with `re:`; blank lines and `#` comments are ignored.
+[`upload-exclude.txt`](upload-exclude.txt) lists the large data packages
+(SNPlocs, BSgenome, MafDb, phastCons and others; about 29 GB of a 3.24
+release cycle):
+
+```bash
+bin/bioc-upload --exclude-from upload-exclude.txt ~/bioc-builds/<cycle>
+```
+
 ### Checking the upload
 
 ```r
@@ -346,6 +357,7 @@ with `loginctl enable-linger`.
 bin/bioc-build             # the driver (all commands)
 bin/bioc-tmux              # runs start/run in a detached tmux session
 bin/bioc-upload            # uploads a cycle to the Bioconductor bucket (authorized users)
+upload-exclude.txt         # packages bioc-upload --exclude-from leaves out
 lib/find_ready_pkgs.py     # picks packages whose deps are built (unchanged from k8s-builder)
 lib/cycle_status.py        # progress and completion check
 pod/deps_json.R            # dependency graph (unchanged from k8s-builder)

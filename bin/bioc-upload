@@ -4,7 +4,7 @@
 # write access to gs://bioconductor-packages. See README.md.
 #
 # Usage:
-#   bioc-upload [--dry-run] [--yes] [--exclude REGEX] CYCLE_DIR
+#   bioc-upload [--dry-run] [--yes] [--exclude REGEX] [--exclude-from FILE] CYCLE_DIR
 #
 #   --dry-run          Check access and build the merged index, but upload
 #                      nothing.
@@ -14,6 +14,13 @@
 #                      uploaded, not carried over from the bucket and not in
 #                      the index. Files already in the bucket are kept. Repeat
 #                      to give several patterns.
+#   --exclude-from FILE
+#                      Read patterns from FILE, one per line: a glob matched
+#                      against the whole package name (e.g. BSgenome.*), or a
+#                      regex as above when the line starts with re:. Blank
+#                      lines and lines starting with # are ignored. The
+#                      repository's upload-exclude.txt lists large data
+#                      packages.
 #
 # Environment:
 #   BIOC_UPLOAD_BUCKET   Bucket to upload to (default bioconductor-packages)
@@ -33,14 +40,42 @@ die() { log "ERROR: $*"; exit 1; }
 # shellcheck disable=SC2086
 dk() { ${DOCKER} "$@"; }
 
+# A glob, matched against the whole package name, as an anchored ERE.
+glob_to_ere() {
+  printf '^%s$' "$(printf '%s' "$1" |
+    sed -e 's/[.^$+(){}|\\]/\\&/g' -e 's/\*/.*/g' -e 's/?/./g')"
+}
+
+# Add the patterns in a file to excludes: globs, or regexes after re:.
+read_exclude_file() {
+  [[ -f "$1" && -r "$1" ]] || die "Cannot read exclude file: $1"
+  local line n=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == re:* ]]; then
+      excludes+=("${line#re:}")
+    else
+      excludes+=("$(glob_to_ere "${line}")")
+    fi
+    n=$(( n + 1 ))
+  done < "$1"
+  (( n > 0 )) || die "No patterns in exclude file: $1"
+  exclude_files+=("$1 (${n} patterns)")
+}
+
 dry_run=0
 yes=0
 excludes=()
+exclude_files=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
     --yes) yes=1; shift ;;
     --exclude) excludes+=("${2:?--exclude needs a regex}"); shift 2 ;;
+    --exclude-from) read_exclude_file "${2:?--exclude-from needs a file}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 1 ;;
     *) break ;;
@@ -173,6 +208,7 @@ Index:          ${new_count} packages (was ${old_count})
 
 EOF
 
+for f in "${exclude_files[@]}"; do log "Exclude file: ${f}"; done
 for name in "${skipped[@]}"; do log "Excluded: ${name}"; done
 
 if (( dry_run )); then

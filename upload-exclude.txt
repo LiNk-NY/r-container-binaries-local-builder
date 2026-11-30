@@ -1,0 +1,28 @@
+# Packages that bioc-upload leaves out, used with
+#   bin/bioc-upload --exclude-from upload-exclude.txt CYCLE_DIR
+#
+# One pattern per line, matched against the whole package name. Lines are
+# globs (* any characters, ? one character, [abc] one of the characters);
+# start a line with re: to give a POSIX extended regex instead (unanchored,
+# e.g. re:^SNPlocs\.). Blank lines and lines starting with # are ignored.
+#
+# Large data packages with no compiled code. A binary saves users nothing
+# over the source package, which install.packages() then gets from the
+# Bioconductor repository. Sizes are from the 3.24 release cycle.
+
+# dbSNP SNP locations (0.1-6.2 GB each)
+SNPlocs.*
+XtraSNPlocs.*
+
+# Full genome sequences (0.3-0.8 GB each, 11.5 GB in all)
+BSgenome.*
+
+# Minor allele frequencies (0.4-1.6 GB each)
+MafDb.*
+MafH5.*
+
+# Conservation scores (about 1 GB each)
+phastCons*
+
+# Experiment data (3.4 GB)
+ChIPXpressData
