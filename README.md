@@ -15,7 +15,7 @@ upload steps:
 | Scheduler limits concurrency by CPU requests | `MAX_JOBS` build slots |
 | `backoffLimit`, `activeDeadlineSeconds` | `BUILD_ATTEMPTS`, `BUILD_TIMEOUT_SECONDS` |
 | 500Gi NFS volume per cycle | A directory on local disk, bind-mounted at `/mnt` |
-| Index, merge old binaries from GCS, `rclone` upload | Index only; binaries stay on disk |
+| Index, merge old binaries from GCS, `rclone` upload | Index; `bin/bioc-upload` merges and uploads (see [Uploading to the Bioconductor bucket](#uploading-to-the-bioconductor-bucket)) |
 | README status table, Slack notification | `bin/bioc-build status` |
 
 ## Requirements
@@ -195,6 +195,69 @@ only print output, such as
 `ssh supermicro r-container-binaries-local-builder/bin/bioc-build list`,
 don't need it.
 
+## Uploading to the Bioconductor bucket
+
+Only authorized users can do this: it needs write access to the
+`gs://bioconductor-packages` bucket, which is limited to the Bioconductor
+core team. Without it, the binaries stay on disk and can be installed with
+a `file://` `contriburl` (see [Quick start](#quick-start)).
+
+Binaries are served from
+
+```
+gs://bioconductor-packages/<bioc_version>/container-binaries/<container_name>/src/contrib/
+```
+
+for example
+`gs://bioconductor-packages/3.24/container-binaries/bioconductor_docker_devel-amd64/src/contrib/`
+([browse in the Cloud console](https://console.cloud.google.com/storage/browser/bioconductor-packages/3.24)).
+`<bioc_version>` and `<container_name>` are in the cycle directory's
+`bioc_version` and `container_name` files. The container name comes from
+`BIOCONDUCTOR_NAME` in the image, so devel and release images upload to
+different directories.
+
+`bin/bioc-upload` does the upload from the server that ran the cycle:
+
+```bash
+ssh supermicro
+cd ~/r-container-binaries-local-builder
+gcloud auth login --no-launch-browser        # once; an authorized account
+bin/bioc-upload --dry-run ~/bioc-builds/<cycle>
+bin/bioc-upload ~/bioc-builds/<cycle>
+```
+
+It needs the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install)
+and runs only on a finished, indexed cycle whose driver has stopped. It:
+
+1. Checks that the active `gcloud` account can create and delete objects in
+   the bucket, and stops before touching anything if not.
+2. Merges the index. The cycle's `PACKAGES` lists only the packages this
+   cycle built; uploading it as is would drop every package that failed, was
+   blocked, or wasn't part of the cycle, although their older binaries are
+   still in the bucket. As in k8s-builder, it downloads the bucket's
+   `PACKAGES` and the binaries of those packages and indexes them with the
+   new ones, in the cycle's image. It stops if the merged index has fewer
+   packages than the bucket's.
+3. Shows the destination, account and counts, and asks before uploading
+   (`--yes` skips the question; `--dry-run` stops here).
+4. Uploads the tarballs, then the index, so the index never lists a file
+   that isn't there yet. The index is uploaded with `Cache-Control:
+   no-cache`, so clients don't get a cached copy of the old one.
+5. Appends a line to `uploads.log` in the cycle directory.
+
+Tarballs already in the bucket are overwritten when a package is rebuilt at
+the same version, which keeps them matching the `MD5sum` in the new index.
+Older versions stay in the bucket; the index lists only the latest. To test
+against another bucket, set `BIOC_UPLOAD_BUCKET`.
+
+### Checking the upload
+
+```r
+contrib <- "https://storage.googleapis.com/bioconductor-packages/3.24/container-binaries/bioconductor_docker_devel-amd64/src/contrib"
+nrow(available.packages(contriburl = contrib))
+install.packages("S4Vectors", contriburl = contrib)
+```
+
 ### Example: a full cycle on a shared 96-core server
 
 These are the settings used for a RELEASE_3_24 cycle on a shared server
@@ -270,6 +333,7 @@ with `loginctl enable-linger`.
 ```
 bin/bioc-build             # the driver (all commands)
 bin/bioc-tmux              # runs start/run in a detached tmux session
+bin/bioc-upload            # uploads a cycle to the Bioconductor bucket (authorized users)
 lib/find_ready_pkgs.py     # picks packages whose deps are built (unchanged from k8s-builder)
 lib/cycle_status.py        # progress and completion check
 pod/deps_json.R            # dependency graph (unchanged from k8s-builder)

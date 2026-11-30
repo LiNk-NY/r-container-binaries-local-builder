@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# bioc-upload - Upload a finished cycle's binaries and a merged PACKAGES index
+# to the Bioconductor bucket. Only authorized users can do this: it needs
+# write access to gs://bioconductor-packages. See README.md.
+#
+# Usage:
+#   bioc-upload [--dry-run] [--yes] CYCLE_DIR
+#
+#   --dry-run   Check access and build the merged index, but upload nothing.
+#   --yes       Don't ask for confirmation before uploading.
+#
+# Environment:
+#   BIOC_UPLOAD_BUCKET   Bucket to upload to (default bioconductor-packages)
+#   DOCKER               Container CLI (default docker)
+#
+# Binaries go to
+#   gs://$BIOC_UPLOAD_BUCKET/<bioc_version>/container-binaries/<container_name>/src/contrib/
+
+set -euo pipefail
+
+DOCKER="${DOCKER:-docker}"
+BUCKET="${BIOC_UPLOAD_BUCKET:-bioconductor-packages}"
+
+usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+# shellcheck disable=SC2086
+dk() { ${DOCKER} "$@"; }
+
+dry_run=0
+yes=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) dry_run=1; shift ;;
+    --yes) yes=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; exit 1 ;;
+    *) break ;;
+  esac
+done
+[[ $# -eq 1 ]] || { usage >&2; exit 1; }
+
+# --- The cycle -------------------------------------------------------------
+
+[[ -f "$1/cycle.env" ]] || die "Not a cycle directory: $1"
+CYCLE_DIR="$(cd "$1" && pwd)"
+TARBALLS="${CYCLE_DIR}/data/tarballs"
+# shellcheck source=/dev/null
+source "${CYCLE_DIR}/cycle.env"   # IMAGE_ID
+
+[[ -f "${CYCLE_DIR}/cycle_complete_time" ]] ||
+  die "The cycle is not indexed yet; finish it or run 'bioc-build index' first"
+exec 9>"${CYCLE_DIR}/.lock"
+flock -n 9 || die "The driver is running; wait for it or run 'bioc-build stop' first"
+
+bioc_version="$(cat "${CYCLE_DIR}/bioc_version")"
+container_name="$(cat "${CYCLE_DIR}/container_name")"
+[[ -n "${bioc_version}" && -n "${container_name}" ]] ||
+  die "bioc_version or container_name is empty in ${CYCLE_DIR}"
+DEST="gs://${BUCKET}/${bioc_version}/container-binaries/${container_name}/src/contrib"
+
+shopt -s nullglob
+new_tarballs=("${TARBALLS}"/*.tar.gz)
+shopt -u nullglob
+(( ${#new_tarballs[@]} > 0 )) || die "No tarballs in ${TARBALLS}"
+
+# --- Authorization ---------------------------------------------------------
+
+command -v gcloud >/dev/null ||
+  die "gcloud is not installed; see https://cloud.google.com/sdk/docs/install"
+account="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
+[[ -n "${account}" ]] ||
+  die "No active gcloud account; run 'gcloud auth login --no-launch-browser'"
+
+# Ask Cloud Storage which permissions this account has on the bucket.
+# Overwriting an object needs delete as well as create.
+token="$(gcloud auth print-access-token 2>/dev/null)" ||
+  die "Could not get an access token for ${account}; run 'gcloud auth login' again"
+granted="$(curl -sfS -H "Authorization: Bearer ${token}" \
+  "https://storage.googleapis.com/storage/v1/b/${BUCKET}/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.delete" |
+  python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin).get("permissions", [])))')" ||
+  die "Could not check permissions on gs://${BUCKET}"
+for perm in storage.objects.create storage.objects.delete; do
+  [[ " ${granted} " == *" ${perm} "* ]] ||
+    die "${account} is not authorized to upload to gs://${BUCKET} (missing ${perm})"
+done
+log "Authorized as ${account}"
+
+# --- Merge the index -------------------------------------------------------
+
+# The cycle's PACKAGES lists only what this cycle built. Keep the bucket's
+# latest binary of every other package in the index, as k8s-builder does.
+MERGE="$(mktemp -d "${CYCLE_DIR}/upload.XXXXXX")"
+trap 'rm -rf "${MERGE}"' EXIT
+
+in_image() {
+  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "${TARBALLS}:/new:ro" -v "${MERGE}:/m" -w /m "${IMAGE_ID}" "$@"
+}
+
+carried=0
+if gcloud storage cp "${DEST}/PACKAGES" "${MERGE}/PACKAGES.old" >/dev/null 2>&1; then
+  in_image Rscript -e '
+    old <- read.dcf("PACKAGES.old", fields = c("Package", "File"))
+    built <- sub("_.*", "", list.files("/new", pattern = "[.]tar[.]gz$"))
+    keep <- !old[, "Package"] %in% built & !is.na(old[, "File"])
+    writeLines(old[keep, "File"], "carryover.txt")' ||
+    die "Could not read the bucket's PACKAGES"
+  carried="$(grep -c . "${MERGE}/carryover.txt" || true)"
+  if (( carried > 0 )); then
+    log "Downloading ${carried} binaries this cycle didn't build"
+    sed "s|^|${DEST}/|" "${MERGE}/carryover.txt" | gcloud storage cp -I "${MERGE}/" ||
+      die "Could not download the binaries to carry over"
+  fi
+  old_count="$(grep -c '^Package:' "${MERGE}/PACKAGES.old" || true)"
+else
+  log "No PACKAGES at ${DEST}; this is the first upload there"
+  old_count=0
+fi
+
+log "Writing the merged index"
+in_image Rscript -e '
+  for (f in list.files("/new", pattern = "[.]tar[.]gz$"))
+    if (!file.exists(f)) file.symlink(file.path("/new", f), f)
+  tools::write_PACKAGES(".", addFiles = TRUE, latestOnly = TRUE)' ||
+  die "Indexing failed"
+new_count="$(grep -c '^Package:' "${MERGE}/PACKAGES" || true)"
+(( new_count >= old_count )) ||
+  die "The merged index has ${new_count} packages, fewer than the ${old_count} in the bucket"
+
+cat >&2 <<EOF
+
+Destination:    ${DEST}/
+Account:        ${account}
+Upload:         ${#new_tarballs[@]} tarballs from this cycle
+Carried over:   ${carried} packages already in the bucket
+Index:          ${new_count} packages (was ${old_count})
+
+EOF
+
+if (( dry_run )); then
+  log "Dry run; nothing uploaded"
+  exit 0
+fi
+if (( ! yes )); then
+  [[ -t 0 ]] || die "Not a terminal; pass --yes to upload without asking"
+  read -r -p "Upload? [y/N] " answer
+  [[ "${answer}" == [yY]* ]] || { log "Cancelled"; exit 1; }
+fi
+
+# --- Upload ----------------------------------------------------------------
+
+# Tarballs first and the index last, so the index never lists a missing file.
+log "Uploading ${#new_tarballs[@]} tarballs"
+gcloud storage cp "${new_tarballs[@]}" "${DEST}/" || die "Tarball upload failed; the index was not changed"
+log "Uploading the index"
+gcloud storage cp --cache-control=no-cache \
+  "${MERGE}/PACKAGES" "${MERGE}/PACKAGES.gz" "${MERGE}/PACKAGES.rds" "${DEST}/" ||
+  die "Index upload failed; the tarballs are uploaded, so rerun to retry"
+
+printf '%s %s %s\n' "$(date '+%F %T %Z')" "${account}" "${DEST}" >> "${CYCLE_DIR}/uploads.log"
+log "Done: https://storage.googleapis.com/${DEST#gs://}/"
