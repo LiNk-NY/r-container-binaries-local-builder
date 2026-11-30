@@ -4,10 +4,16 @@
 # write access to gs://bioconductor-packages. See README.md.
 #
 # Usage:
-#   bioc-upload [--dry-run] [--yes] CYCLE_DIR
+#   bioc-upload [--dry-run] [--yes] [--exclude REGEX] CYCLE_DIR
 #
-#   --dry-run   Check access and build the merged index, but upload nothing.
-#   --yes       Don't ask for confirmation before uploading.
+#   --dry-run          Check access and build the merged index, but upload
+#                      nothing.
+#   --yes              Don't ask for confirmation before uploading.
+#   --exclude REGEX    Leave out packages whose name matches REGEX (POSIX
+#                      extended regex, e.g. '^SNPlocs\.'): they are not
+#                      uploaded, not carried over from the bucket and not in
+#                      the index. Files already in the bucket are kept. Repeat
+#                      to give several patterns.
 #
 # Environment:
 #   BIOC_UPLOAD_BUCKET   Bucket to upload to (default bioconductor-packages)
@@ -29,10 +35,12 @@ dk() { ${DOCKER} "$@"; }
 
 dry_run=0
 yes=0
+excludes=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
     --yes) yes=1; shift ;;
+    --exclude) excludes+=("${2:?--exclude needs a regex}"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 1 ;;
     *) break ;;
@@ -59,10 +67,28 @@ container_name="$(cat "${CYCLE_DIR}/container_name")"
   die "bioc_version or container_name is empty in ${CYCLE_DIR}"
 DEST="gs://${BUCKET}/${bioc_version}/container-binaries/${container_name}/src/contrib"
 
+# One regex for all --exclude patterns; empty means exclude nothing.
+EXCLUDE=""
+for re in "${excludes[@]}"; do
+  [[ "${re}" =~ ^[[:space:]]*$ ]] && die "--exclude needs a non-empty regex"
+  rc=0; [[ "" =~ ${re} ]] || rc=$?
+  (( rc != 2 )) || die "Invalid regex for --exclude: ${re}"
+  EXCLUDE="${EXCLUDE:+${EXCLUDE}|}(${re})"
+done
+
+excluded() { [[ -n "${EXCLUDE}" && "$1" =~ ${EXCLUDE} ]]; }
+
 shopt -s nullglob
-new_tarballs=("${TARBALLS}"/*.tar.gz)
+all_tarballs=("${TARBALLS}"/*.tar.gz)
 shopt -u nullglob
-(( ${#new_tarballs[@]} > 0 )) || die "No tarballs in ${TARBALLS}"
+(( ${#all_tarballs[@]} > 0 )) || die "No tarballs in ${TARBALLS}"
+new_tarballs=()
+skipped=()
+for f in "${all_tarballs[@]}"; do
+  name="${f##*/}"
+  if excluded "${name%%_*}"; then skipped+=("${name}"); else new_tarballs+=("${f}"); fi
+done
+(( ${#new_tarballs[@]} > 0 )) || die "--exclude leaves no tarballs to upload"
 
 # --- Authorization ---------------------------------------------------------
 
@@ -94,17 +120,27 @@ MERGE="$(mktemp -d "${CYCLE_DIR}/upload.XXXXXX")"
 trap 'rm -rf "${MERGE}"' EXIT
 
 in_image() {
-  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e EXCLUDE="${EXCLUDE}" \
     -v "${TARBALLS}:/new:ro" -v "${MERGE}:/m" -w /m "${IMAGE_ID}" "$@"
 }
 
+# Link the tarballs to index. The links point to /new, where in_image
+# mounts the cycle's tarballs.
+for f in "${new_tarballs[@]}"; do ln -s "/new/${f##*/}" "${MERGE}/${f##*/}"; done
+
 carried=0
+old_count=0
+old_kept=0
 if gcloud storage cp "${DEST}/PACKAGES" "${MERGE}/PACKAGES.old" >/dev/null 2>&1; then
   in_image Rscript -e '
     old <- read.dcf("PACKAGES.old", fields = c("Package", "File"))
-    built <- sub("_.*", "", list.files("/new", pattern = "[.]tar[.]gz$"))
-    keep <- !old[, "Package"] %in% built & !is.na(old[, "File"])
-    writeLines(old[keep, "File"], "carryover.txt")' ||
+    exclude <- Sys.getenv("EXCLUDE")
+    dropped <- if (nzchar(exclude)) grepl(exclude, old[, "Package"]) else
+      logical(nrow(old))
+    built <- sub("_.*", "", list.files(".", pattern = "[.]tar[.]gz$"))
+    keep <- !old[, "Package"] %in% built & !is.na(old[, "File"]) & !dropped
+    writeLines(old[keep, "File"], "carryover.txt")
+    writeLines(as.character(sum(!dropped)), "old_kept.txt")' ||
     die "Could not read the bucket's PACKAGES"
   carried="$(grep -c . "${MERGE}/carryover.txt" || true)"
   if (( carried > 0 )); then
@@ -113,20 +149,18 @@ if gcloud storage cp "${DEST}/PACKAGES" "${MERGE}/PACKAGES.old" >/dev/null 2>&1;
       die "Could not download the binaries to carry over"
   fi
   old_count="$(grep -c '^Package:' "${MERGE}/PACKAGES.old" || true)"
+  old_kept="$(cat "${MERGE}/old_kept.txt")"
 else
   log "No PACKAGES at ${DEST}; this is the first upload there"
-  old_count=0
 fi
 
 log "Writing the merged index"
 in_image Rscript -e '
-  for (f in list.files("/new", pattern = "[.]tar[.]gz$"))
-    if (!file.exists(f)) file.symlink(file.path("/new", f), f)
   tools::write_PACKAGES(".", addFiles = TRUE, latestOnly = TRUE)' ||
   die "Indexing failed"
 new_count="$(grep -c '^Package:' "${MERGE}/PACKAGES" || true)"
-(( new_count >= old_count )) ||
-  die "The merged index has ${new_count} packages, fewer than the ${old_count} in the bucket"
+(( new_count >= old_kept )) ||
+  die "The merged index has ${new_count} packages, fewer than the ${old_kept} it should keep from the bucket"
 
 cat >&2 <<EOF
 
@@ -134,9 +168,12 @@ Destination:    ${DEST}/
 Account:        ${account}
 Upload:         ${#new_tarballs[@]} tarballs from this cycle
 Carried over:   ${carried} packages already in the bucket
+Excluded:       ${#skipped[@]} tarballs from this cycle, $(( old_count - old_kept )) packages from the old index
 Index:          ${new_count} packages (was ${old_count})
 
 EOF
+
+for name in "${skipped[@]}"; do log "Excluded: ${name}"; done
 
 if (( dry_run )); then
   log "Dry run; nothing uploaded"

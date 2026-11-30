@@ -250,6 +250,18 @@ the same version, which keeps them matching the `MD5sum` in the new index.
 Older versions stay in the bucket; the index lists only the latest. To test
 against another bucket, set `BIOC_UPLOAD_BUCKET`.
 
+`--exclude REGEX` leaves out packages whose name matches a POSIX extended
+regex, such as large data packages with no compiled code, which users can
+install from the source repository just as quickly:
+
+```bash
+bin/bioc-upload --exclude '^(Xtra)?SNPlocs\.' ~/bioc-builds/<cycle>
+```
+
+Excluded packages are not uploaded, not carried over from the bucket, and
+not listed in the new index. Their files already in the bucket are kept.
+Repeat `--exclude` to give several patterns.
+
 ### Checking the upload
 
 ```r
