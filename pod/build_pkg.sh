@@ -11,7 +11,9 @@
 # partially written package or tarball.
 #
 # Input: the PKG environment variable, and optionally BUILD_NCPUS (cores
-# for parallel dependency installs and make -j; default 1).
+# for parallel dependency installs and make -j; default 1) and
+# BUILD_RUNIVERSE (0 turns off R-universe CRAN binaries on R-devel;
+# default 1).
 
 set -euxo pipefail
 shopt -s nullglob
@@ -28,6 +30,7 @@ STAGEDIR="/mnt/.staging"
 STAGE_TAG="$(hostname)"
 WORKDIR="/tmp/build"
 export BUILD_NCPUS="${BUILD_NCPUS:-1}"
+export BUILD_RUNIVERSE="${BUILD_RUNIVERSE:-1}"
 if [ "${BUILD_NCPUS}" -gt 1 ] && [ -z "${MAKEFLAGS:-}" ]; then
   export MAKEFLAGS="-j${BUILD_NCPUS}"
 fi
@@ -71,6 +74,33 @@ time Rscript -e '
   tmp <- Sys.getenv("TEMP_LIBRARY")
   .libPaths(c(tmp, Sys.getenv("SHARED_LIBRARY"), .libPaths()))
   options(Ncpus = as.integer(Sys.getenv("BUILD_NCPUS", "1")))
+  # P3M has no CRAN binaries for R-devel, so on a devel image every CRAN
+  # dependency would compile from source. R-universe builds CRAN binaries
+  # for R-devel on Ubuntu; list its repo ahead of CRAN when it has one for
+  # this distro, architecture and R version (on equal versions the first
+  # repo wins). Same check as bioconductor_docker PR #149.
+  # BUILD_RUNIVERSE=0 turns this off.
+  if (grepl("devel", R.version$status) &&
+      Sys.getenv("BUILD_RUNIVERSE", "1") != "0") {
+    osr <- readLines("/etc/os-release")
+    codename <- sub("^VERSION_CODENAME=", "", grep("^VERSION_CODENAME=", osr, value = TRUE))
+    majmin <- paste(R.version$major, sub("\\..*", "", R.version$minor), sep = ".")
+    runiverse <- sprintf(
+      "https://cran.r-universe.dev/bin/linux/%s-%s/%s",
+      codename, Sys.info()[["machine"]], majmin
+    )
+    found <- tryCatch({
+      con <- url(paste0(runiverse, "/src/contrib/PACKAGES.gz"), "rb")
+      close(con)
+      TRUE
+    }, error = function(e) FALSE)
+    if (found) {
+      message("Using R-universe CRAN binaries: ", runiverse)
+      options(repos = c(RUNIVERSE = runiverse, getOption("repos")))
+    } else {
+      message("No R-universe CRAN binaries at ", runiverse, "; CRAN packages install from source")
+    }
+  }
   # Strong dependencies only (Depends, Imports, LinkingTo). The source
   # tarball already has its vignettes built, and install runs no tests or
   # examples, so Suggests are not needed to build the binary.

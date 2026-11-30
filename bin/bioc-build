@@ -38,6 +38,11 @@ BUILD_CPU_LIMIT="${BUILD_CPU_LIMIT:-}"         # e.g. 2; empty = no limit
 # 1, the lowest) is what orders builds against other users' processes.
 BUILD_NICE="${BUILD_NICE:-}"                   # e.g. 19; empty = no change
 BUILD_CPU_SHARES="${BUILD_CPU_SHARES:-}"       # e.g. 2; empty = default
+# On R-devel images, install CRAN dependencies as R-universe binaries when
+# R-universe has them (P3M has none for R-devel). 0 installs from source.
+BUILD_RUNIVERSE="${BUILD_RUNIVERSE:-1}"
+[[ "${BUILD_RUNIVERSE}" =~ ^[01]$ ]] ||
+  { echo "BUILD_RUNIVERSE must be 0 or 1" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
@@ -69,6 +74,8 @@ Environment:
                          above 1, else none; empty = none)
   BUILD_NICE             Run each build under nice -n (default: none)
   BUILD_CPU_SHARES       docker --cpu-shares per build (default: none)
+  BUILD_RUNIVERSE        On R-devel images, use R-universe CRAN binaries
+                         when available (default 1; 0 = from source)
   POLL_SECONDS           Driver poll interval (default 30)
   DOCKER                 Container CLI (default docker)
 EOF
@@ -147,7 +154,8 @@ dispatch() {
   local args=(run -d --name "bioc-${CYCLE_ID}-${pkg}"
     --label "bioc.cycle=${CYCLE_ID}" --label bioc.role=build
     --label "bioc.pkg=${pkg}" -e "PKG=${pkg}"
-    -e "BUILD_NCPUS=${ncpus}" -v "${DATA_DIR}:/mnt")
+    -e "BUILD_NCPUS=${ncpus}" -e "BUILD_RUNIVERSE=${BUILD_RUNIVERSE}"
+    -v "${DATA_DIR}:/mnt")
   # Equal --memory-swap makes the cap strict (no extra swap on top).
   [[ -z "${BUILD_MEMORY_LIMIT}" ]] ||
     args+=(--memory "${BUILD_MEMORY_LIMIT}" --memory-swap "${BUILD_MEMORY_LIMIT}")
