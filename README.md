@@ -303,8 +303,9 @@ Why these values:
   few packages are ready, and each build compiles many of its own
   dependencies, so it uses all 4. Later many packages are ready but most
   builds compile one package, so the slots keep the machine busy. In a
-  smoke test, the BiocGenerics build (which compiles most of its Suggests)
-  took 13 minutes with 8 cores against 38 minutes with 1.
+  smoke test from when builds still installed Suggests, the BiocGenerics
+  build (which compiled most of its Suggests) took 13 minutes with 8 cores
+  against 38 minutes with 1.
 - `BUILD_MEMORY_LIMIT=32g`: parallel installs and `make -j` in one build use
   more memory than a serial build; 16g risks killing heavy C++ builds.
 - `BUILD_NICE=19` and `BUILD_CPU_SHARES=2`: other users' work comes first,

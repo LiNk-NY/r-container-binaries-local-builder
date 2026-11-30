@@ -71,9 +71,12 @@ time Rscript -e '
   tmp <- Sys.getenv("TEMP_LIBRARY")
   .libPaths(c(tmp, Sys.getenv("SHARED_LIBRARY"), .libPaths()))
   options(Ncpus = as.integer(Sys.getenv("BUILD_NCPUS", "1")))
+  # Strong dependencies only (Depends, Imports, LinkingTo). The source
+  # tarball already has its vignettes built, and install runs no tests or
+  # examples, so Suggests are not needed to build the binary.
   BiocManager::install(
     pkg, INSTALL_opts = "--build", update = TRUE, quiet = FALSE,
-    dependencies = TRUE, force = TRUE, keep_outputs = TRUE
+    dependencies = NA, force = TRUE, keep_outputs = TRUE
   )
   ok <- pkg %in% rownames(installed.packages(lib.loc = tmp))
   q(status = if (ok) 0L else 1L)
