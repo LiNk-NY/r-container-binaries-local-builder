@@ -196,6 +196,77 @@ only print output, such as
 `ssh supermicro r-container-binaries-local-builder/bin/bioc-build list`,
 don't need it.
 
+### Example: a full cycle on a shared 96-core server
+
+These are the settings used for a RELEASE_3_24 cycle on a shared server
+with 96 CPUs and 1 TB of RAM. Adjust the numbers to your machine.
+
+```bash
+ssh supermicro
+cd ~/r-container-binaries-local-builder
+export BIOC_BUILD_ROOT=~/bioc-builds MAX_JOBS=48 BUILD_NCPUS=4 \
+       BUILD_MEMORY_LIMIT=32g BUILD_NICE=19 BUILD_CPU_SHARES=2
+bin/bioc-tmux --session bioc-3-24 start \
+    ghcr.io/bioconductor/bioconductor_docker:RELEASE_3_24
+# detach (prefix d, or prefix : then "detach"), then log out
+```
+
+Why these values:
+
+- `MAX_JOBS=48` with `BUILD_NCPUS=4`: each build is capped at 4 CPUs, so
+  at most 192 CPUs' worth of work is requested on 96 cores. Early in a cycle
+  few packages are ready, and each build compiles many of its own
+  dependencies, so it uses all 4. Later many packages are ready but most
+  builds compile one package, so the slots keep the machine busy. In a
+  smoke test from when builds still installed Suggests, the BiocGenerics
+  build (which compiled most of its Suggests) took 13 minutes with 8 cores
+  against 38 minutes with 1.
+- `BUILD_MEMORY_LIMIT=32g`: parallel installs and `make -j` in one build use
+  more memory than a serial build; 16g risks killing heavy C++ builds.
+- `BUILD_NICE=19` and `BUILD_CPU_SHARES=2`: other users' work comes first,
+  so oversubscribing the CPUs only slows the builds down (see Settings).
+- `--session` gives the session a short fixed name. Add `--no-pull` if the
+  image is already pulled and you want to use it as is.
+
+Check progress from any login, without attaching:
+
+```bash
+cd ~/r-container-binaries-local-builder
+export BIOC_BUILD_ROOT=~/bioc-builds
+bin/bioc-build list                          # cycle directories and state
+bin/bioc-build status ~/bioc-builds/<cycle>  # built, failed, running, blocked
+tail -f ~/bioc-builds/tmux-logs/bioc-3-24-*.log
+tmux attach -t bioc-3-24                     # watch live
+```
+
+To change settings partway through, stop the cycle, close the old tmux
+session (press Enter in it, or `tmux kill-session -t bioc-3-24`), change the
+exports, and resume. Packages already built are kept, and interrupted builds
+start again:
+
+```bash
+bin/bioc-build stop ~/bioc-builds/<cycle>
+export MAX_JOBS=32                           # for example
+bin/bioc-tmux --session bioc-3-24 run ~/bioc-builds/<cycle>
+```
+
+The binaries and the `PACKAGES` index end up in
+`~/bioc-builds/<cycle>/data/tarballs/`.
+
+Alternatively, run it as a transient systemd user service, with its output
+in the journal. Transient units don't survive a reboot either, so resume
+with `run` after one:
+
+```bash
+systemd-run --user --unit=bioc-build-devel \
+  -E BIOC_BUILD_ROOT=/data/bioc-builds \
+  ~/r-container-binaries-local-builder/bin/bioc-build run /data/bioc-builds/<cycle>
+journalctl --user -fu bioc-build-devel
+```
+
+For the service to keep running after you log out, enable lingering once
+with `loginctl enable-linger`.
+
 ## Uploading to the Bioconductor bucket
 
 Only authorized users can do this: it needs write access to the
@@ -274,6 +345,54 @@ release cycle):
 bin/bioc-upload --exclude-from upload-exclude.txt ~/bioc-builds/<cycle>
 ```
 
+### A core set within a size limit
+
+`bin/bioc-core-set` picks the packages to upload when storage is limited
+(for example the 10 GB free tier of Backblaze B2). It ranks Bioconductor
+software packages by
+[download score](https://bioconductor.org/packages/stats/) (distinct
+downloaders over the last 12 months) and, from the top, adds each package
+with the Bioconductor packages it needs to install (Depends, Imports,
+LinkingTo), stopping at the first that would go over the limit. CRAN
+packages are left out and don't count; they install from the container's
+CRAN repository. Packages matching `--exclude-from` are never added.
+
+```bash
+bin/bioc-core-set --max-gb 9 --exclude-from upload-exclude.txt \
+  --output upload-core-3.24.txt ~/bioc-builds/<cycle>
+bin/bioc-upload --include-from upload-core-3.24.txt --max-gb 9 ~/bioc-builds/<cycle>
+```
+
+[`upload-core-3.24.txt`](upload-core-3.24.txt) is the 3.24 release list:
+the top 1264 software packages and their dependencies, 1361 packages,
+8.99 GB. With `--include-from`, packages not in the list are neither
+uploaded nor kept in the index, even if the bucket already has them.
+`--max-gb` stops before uploading if the packages in the new index take
+more than that. Sizes are in GB of 10^9 bytes. Old versions stay in the
+bucket and count towards storage, so leave room for them.
+
+### Uploading to Backblaze B2 (or another rclone remote)
+
+`--remote NAME` uploads with [rclone](https://rclone.org/) to the remote
+`NAME` instead of with `gcloud`, to `NAME:<bucket>/<bioc_version>/...`.
+Create the remote once with `rclone config` (type `b2`), using a B2
+application key restricted to the bucket with the `listFiles`, `readFiles`,
+`writeFiles` and `deleteFiles` capabilities:
+
+```bash
+bin/bioc-upload --remote b2 --include-from upload-core-3.24.txt --max-gb 9 \
+  --dry-run ~/bioc-builds/<cycle>
+```
+
+B2 keys can't be asked what they're allowed to do, so the access check
+writes a small file to the destination and deletes it. On B2:
+
+- Overwriting a file keeps the old one as a hidden version, which still
+  counts towards storage. Set the bucket's lifecycle rule to "Keep only the
+  last version".
+- The index is uploaded without `Cache-Control: no-cache`; set a short
+  `Cache-Control` in the bucket's info if clients see a stale `PACKAGES`.
+
 ### Checking the upload
 
 ```r
@@ -282,84 +401,15 @@ nrow(available.packages(contriburl = contrib))
 install.packages("S4Vectors", contriburl = contrib)
 ```
 
-### Example: a full cycle on a shared 96-core server
-
-These are the settings used for a RELEASE_3_24 cycle on a shared server
-with 96 CPUs and 1 TB of RAM. Adjust the numbers to your machine.
-
-```bash
-ssh supermicro
-cd ~/r-container-binaries-local-builder
-export BIOC_BUILD_ROOT=~/bioc-builds MAX_JOBS=48 BUILD_NCPUS=4 \
-       BUILD_MEMORY_LIMIT=32g BUILD_NICE=19 BUILD_CPU_SHARES=2
-bin/bioc-tmux --session bioc-3-24 start \
-    ghcr.io/bioconductor/bioconductor_docker:RELEASE_3_24
-# detach (prefix d, or prefix : then "detach"), then log out
-```
-
-Why these values:
-
-- `MAX_JOBS=48` with `BUILD_NCPUS=4`: each build is capped at 4 CPUs, so
-  at most 192 CPUs' worth of work is requested on 96 cores. Early in a cycle
-  few packages are ready, and each build compiles many of its own
-  dependencies, so it uses all 4. Later many packages are ready but most
-  builds compile one package, so the slots keep the machine busy. In a
-  smoke test from when builds still installed Suggests, the BiocGenerics
-  build (which compiled most of its Suggests) took 13 minutes with 8 cores
-  against 38 minutes with 1.
-- `BUILD_MEMORY_LIMIT=32g`: parallel installs and `make -j` in one build use
-  more memory than a serial build; 16g risks killing heavy C++ builds.
-- `BUILD_NICE=19` and `BUILD_CPU_SHARES=2`: other users' work comes first,
-  so oversubscribing the CPUs only slows the builds down (see Settings).
-- `--session` gives the session a short fixed name. Add `--no-pull` if the
-  image is already pulled and you want to use it as is.
-
-Check progress from any login, without attaching:
-
-```bash
-cd ~/r-container-binaries-local-builder
-export BIOC_BUILD_ROOT=~/bioc-builds
-bin/bioc-build list                          # cycle directories and state
-bin/bioc-build status ~/bioc-builds/<cycle>  # built, failed, running, blocked
-tail -f ~/bioc-builds/tmux-logs/bioc-3-24-*.log
-tmux attach -t bioc-3-24                     # watch live
-```
-
-To change settings partway through, stop the cycle, close the old tmux
-session (press Enter in it, or `tmux kill-session -t bioc-3-24`), change the
-exports, and resume. Packages already built are kept, and interrupted builds
-start again:
-
-```bash
-bin/bioc-build stop ~/bioc-builds/<cycle>
-export MAX_JOBS=32                           # for example
-bin/bioc-tmux --session bioc-3-24 run ~/bioc-builds/<cycle>
-```
-
-The binaries and the `PACKAGES` index end up in
-`~/bioc-builds/<cycle>/data/tarballs/`.
-
-Alternatively, run it as a transient systemd user service, with its output
-in the journal. Transient units don't survive a reboot either, so resume
-with `run` after one:
-
-```bash
-systemd-run --user --unit=bioc-build-devel \
-  -E BIOC_BUILD_ROOT=/data/bioc-builds \
-  ~/r-container-binaries-local-builder/bin/bioc-build run /data/bioc-builds/<cycle>
-journalctl --user -fu bioc-build-devel
-```
-
-For the service to keep running after you log out, enable lingering once
-with `loginctl enable-linger`.
-
 ## Layout
 
 ```
 bin/bioc-build             # the driver (all commands)
 bin/bioc-tmux              # runs start/run in a detached tmux session
 bin/bioc-upload            # uploads a cycle to the Bioconductor bucket (authorized users)
+bin/bioc-core-set          # picks a core set of packages within a size limit
 upload-exclude.txt         # packages bioc-upload --exclude-from leaves out
+upload-core-3.24.txt       # 3.24 core set for bioc-upload --include-from
 lib/find_ready_pkgs.py     # picks packages whose deps are built (unchanged from k8s-builder)
 lib/cycle_status.py        # progress and completion check
 pod/deps_json.R            # dependency graph (unchanged from k8s-builder)

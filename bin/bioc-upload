@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # bioc-upload - Upload a finished cycle's binaries and a merged PACKAGES index
-# to the Bioconductor bucket. Only authorized users can do this: it needs
-# write access to gs://bioconductor-packages. See README.md.
+# to a bucket. Only authorized users can do this: it needs write access to
+# the bucket (gs://bioconductor-packages by default). See README.md.
 #
 # Usage:
-#   bioc-upload [--dry-run] [--yes] [--exclude REGEX] [--exclude-from FILE] CYCLE_DIR
+#   bioc-upload [options] CYCLE_DIR
 #
 #   --dry-run          Check access and build the merged index, but upload
 #                      nothing.
 #   --yes              Don't ask for confirmation before uploading.
+#   --remote NAME      Upload with rclone to the remote NAME (e.g. b2, as set
+#                      up with `rclone config`) instead of to Google Cloud
+#                      Storage with gcloud.
+#   --include-from FILE
+#                      Upload only packages listed in FILE (same format as
+#                      --exclude-from). Packages already in the bucket that
+#                      are not listed are left out of the index too. See
+#                      bin/bioc-core-set.
 #   --exclude REGEX    Leave out packages whose name matches REGEX (POSIX
 #                      extended regex, e.g. '^SNPlocs\.'): they are not
 #                      uploaded, not carried over from the bucket and not in
@@ -21,18 +29,23 @@
 #                      lines and lines starting with # are ignored. The
 #                      repository's upload-exclude.txt lists large data
 #                      packages.
+#   --max-gb N         Stop if the packages in the new index take more than
+#                      N GB (10^9 bytes).
 #
 # Environment:
 #   BIOC_UPLOAD_BUCKET   Bucket to upload to (default bioconductor-packages)
+#   BIOC_UPLOAD_REMOTE   Same as --remote
 #   DOCKER               Container CLI (default docker)
 #
 # Binaries go to
-#   gs://$BIOC_UPLOAD_BUCKET/<bioc_version>/container-binaries/<container_name>/src/contrib/
+#   <bucket>/<bioc_version>/container-binaries/<container_name>/src/contrib/
+# that is gs://<bucket>/... with gcloud, or <remote>:<bucket>/... with rclone.
 
 set -euo pipefail
 
 DOCKER="${DOCKER:-docker}"
 BUCKET="${BIOC_UPLOAD_BUCKET:-bioconductor-packages}"
+REMOTE="${BIOC_UPLOAD_REMOTE:-}"
 
 usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
@@ -46,42 +59,65 @@ glob_to_ere() {
     sed -e 's/[.^$+(){}|\\]/\\&/g' -e 's/\*/.*/g' -e 's/?/./g')"
 }
 
-# Add the patterns in a file to excludes: globs, or regexes after re:.
-read_exclude_file() {
-  [[ -f "$1" && -r "$1" ]] || die "Cannot read exclude file: $1"
-  local line n=0
+# Add the patterns in file $2 to the array named $1: globs, or regexes after
+# re:. Records the file in pattern_files.
+read_pattern_file() {
+  local -n into="$1"
+  local file="$2" line n=0
+  [[ -f "${file}" && -r "${file}" ]] || die "Cannot read pattern file: ${file}"
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
     if [[ "${line}" == re:* ]]; then
-      excludes+=("${line#re:}")
+      into+=("${line#re:}")
     else
-      excludes+=("$(glob_to_ere "${line}")")
+      into+=("$(glob_to_ere "${line}")")
     fi
     n=$(( n + 1 ))
-  done < "$1"
-  (( n > 0 )) || die "No patterns in exclude file: $1"
-  exclude_files+=("$1 (${n} patterns)")
+  done < "${file}"
+  (( n > 0 )) || die "No patterns in ${file}"
+  pattern_files+=("${file} (${n} patterns)")
+}
+
+# Join the regexes named by $1 into one; die on an invalid one.
+join_regex() {
+  local -n from="$1"
+  local re out=""
+  for re in "${from[@]}"; do
+    [[ "${re}" =~ ^[[:space:]]*$ ]] && die "Empty pattern"
+    local rc=0; [[ "" =~ ${re} ]] || rc=$?
+    (( rc != 2 )) || die "Invalid regex: ${re}"
+    out="${out:+${out}|}(${re})"
+  done
+  printf '%s' "${out}"
 }
 
 dry_run=0
 yes=0
+max_gb=""
 excludes=()
-exclude_files=()
+includes=()
+pattern_files=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
     --yes) yes=1; shift ;;
+    --remote) REMOTE="${2:?--remote needs an rclone remote name}"; shift 2 ;;
     --exclude) excludes+=("${2:?--exclude needs a regex}"); shift 2 ;;
-    --exclude-from) read_exclude_file "${2:?--exclude-from needs a file}"; shift 2 ;;
+    --exclude-from) read_pattern_file excludes "${2:?--exclude-from needs a file}"; shift 2 ;;
+    --include-from) read_pattern_file includes "${2:?--include-from needs a file}"; shift 2 ;;
+    --max-gb) max_gb="${2:?--max-gb needs a number}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 1 ;;
     *) break ;;
   esac
 done
 [[ $# -eq 1 ]] || { usage >&2; exit 1; }
+[[ -z "${max_gb}" || "${max_gb}" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+  die "--max-gb needs a number, e.g. 9 or 9.5"
+REMOTE="${REMOTE%:}"
 
 # --- The cycle -------------------------------------------------------------
 
@@ -100,18 +136,19 @@ bioc_version="$(cat "${CYCLE_DIR}/bioc_version")"
 container_name="$(cat "${CYCLE_DIR}/container_name")"
 [[ -n "${bioc_version}" && -n "${container_name}" ]] ||
   die "bioc_version or container_name is empty in ${CYCLE_DIR}"
-DEST="gs://${BUCKET}/${bioc_version}/container-binaries/${container_name}/src/contrib"
+DEST_PATH="${BUCKET}/${bioc_version}/container-binaries/${container_name}/src/contrib"
+if [[ -n "${REMOTE}" ]]; then DEST="${REMOTE}:${DEST_PATH}"; else DEST="gs://${DEST_PATH}"; fi
 
-# One regex for all --exclude patterns; empty means exclude nothing.
-EXCLUDE=""
-for re in "${excludes[@]}"; do
-  [[ "${re}" =~ ^[[:space:]]*$ ]] && die "--exclude needs a non-empty regex"
-  rc=0; [[ "" =~ ${re} ]] || rc=$?
-  (( rc != 2 )) || die "Invalid regex for --exclude: ${re}"
-  EXCLUDE="${EXCLUDE:+${EXCLUDE}|}(${re})"
-done
+# One regex each; empty means no filter.
+EXCLUDE="$(join_regex excludes)"
+INCLUDE="$(join_regex includes)"
 
-excluded() { [[ -n "${EXCLUDE}" && "$1" =~ ${EXCLUDE} ]]; }
+# A package is uploaded and indexed when it is included (or there is no
+# include list) and not excluded.
+selected() {
+  [[ -z "${INCLUDE}" || "$1" =~ ${INCLUDE} ]] || return 1
+  [[ -z "${EXCLUDE}" || ! "$1" =~ ${EXCLUDE} ]]
+}
 
 shopt -s nullglob
 all_tarballs=("${TARBALLS}"/*.tar.gz)
@@ -121,41 +158,100 @@ new_tarballs=()
 skipped=()
 for f in "${all_tarballs[@]}"; do
   name="${f##*/}"
-  if excluded "${name%%_*}"; then skipped+=("${name}"); else new_tarballs+=("${f}"); fi
+  if selected "${name%%_*}"; then new_tarballs+=("${f}"); else skipped+=("${name}"); fi
 done
-(( ${#new_tarballs[@]} > 0 )) || die "--exclude leaves no tarballs to upload"
+(( ${#new_tarballs[@]} > 0 )) || die "The include and exclude patterns leave no tarballs to upload"
 
 # --- Authorization ---------------------------------------------------------
 
-command -v gcloud >/dev/null ||
-  die "gcloud is not installed; see https://cloud.google.com/sdk/docs/install"
-account="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
-[[ -n "${account}" ]] ||
-  die "No active gcloud account; run 'gcloud auth login --no-launch-browser'"
+check_gcloud() {
+  command -v gcloud >/dev/null ||
+    die "gcloud is not installed; see https://cloud.google.com/sdk/docs/install"
+  account="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
+  [[ -n "${account}" ]] ||
+    die "No active gcloud account; run 'gcloud auth login --no-launch-browser'"
+  # Ask Cloud Storage which permissions this account has on the bucket.
+  # Overwriting an object needs delete as well as create.
+  local token granted perm
+  token="$(gcloud auth print-access-token 2>/dev/null)" ||
+    die "Could not get an access token for ${account}; run 'gcloud auth login' again"
+  granted="$(curl -sfS -H "Authorization: Bearer ${token}" \
+    "https://storage.googleapis.com/storage/v1/b/${BUCKET}/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.delete" |
+    python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin).get("permissions", [])))')" ||
+    die "Could not check permissions on gs://${BUCKET}"
+  for perm in storage.objects.create storage.objects.delete; do
+    [[ " ${granted} " == *" ${perm} "* ]] ||
+      die "${account} is not authorized to upload to gs://${BUCKET} (missing ${perm})"
+  done
+}
 
-# Ask Cloud Storage which permissions this account has on the bucket.
-# Overwriting an object needs delete as well as create.
-token="$(gcloud auth print-access-token 2>/dev/null)" ||
-  die "Could not get an access token for ${account}; run 'gcloud auth login' again"
-granted="$(curl -sfS -H "Authorization: Bearer ${token}" \
-  "https://storage.googleapis.com/storage/v1/b/${BUCKET}/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.delete" |
-  python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin).get("permissions", [])))')" ||
-  die "Could not check permissions on gs://${BUCKET}"
-for perm in storage.objects.create storage.objects.delete; do
-  [[ " ${granted} " == *" ${perm} "* ]] ||
-    die "${account} is not authorized to upload to gs://${BUCKET} (missing ${perm})"
-done
+check_rclone() {
+  command -v rclone >/dev/null || die "rclone is not installed; see https://rclone.org/install/"
+  local type
+  type="$(rclone listremotes --long 2>/dev/null | awk -v r="${REMOTE}:" '$1 == r { print $2 }')"
+  [[ -n "${type}" ]] || die "No rclone remote named ${REMOTE}; set one up with 'rclone config'"
+  account="rclone remote ${REMOTE} (${type})"
+  # Application keys can't be asked what they may do, so write and delete a
+  # small file. --b2-hard-delete removes it on B2 instead of hiding it.
+  local probe=".bioc-upload-access-check"
+  printf 'bioc-upload access check\n' > "${MERGE}/${probe}"
+  rclone copyto "${MERGE}/${probe}" "${DEST}/${probe}" 2>"${MERGE}/rclone.err" ||
+    die "${account} cannot write to ${DEST}: $(tail -1 "${MERGE}/rclone.err")"
+  rclone deletefile --b2-hard-delete "${DEST}/${probe}" 2>"${MERGE}/rclone.err" ||
+    die "${account} can write but not delete in ${DEST}: $(tail -1 "${MERGE}/rclone.err")"
+  rm -f "${MERGE}/${probe}"
+}
+
+MERGE="$(mktemp -d "${CYCLE_DIR}/upload.XXXXXX")"
+trap 'rm -rf "${MERGE}"' EXIT
+
+if [[ -n "${REMOTE}" ]]; then check_rclone; else check_gcloud; fi
 log "Authorized as ${account}"
+
+# --- Bucket operations -----------------------------------------------------
+
+# Download the bucket's PACKAGES to $1; return 1 if there is none.
+fetch_index() {
+  if [[ -n "${REMOTE}" ]]; then
+    local found rc=0
+    found="$(rclone lsf --files-only --include '/PACKAGES' "${DEST}/" 2>"${MERGE}/rclone.err")" || rc=$?
+    # rclone exits 3 when the directory doesn't exist yet.
+    (( rc == 0 || rc == 3 )) || die "Could not list ${DEST}: $(tail -1 "${MERGE}/rclone.err")"
+    [[ "${found}" == PACKAGES ]] || return 1
+    rclone copyto "${DEST}/PACKAGES" "$1" || die "Could not download ${DEST}/PACKAGES"
+  else
+    gcloud storage cp "${DEST}/PACKAGES" "$1" >/dev/null 2>&1
+  fi
+}
+
+# Download the files listed (by name) in $1 from the bucket into $2.
+fetch_files() {
+  if [[ -n "${REMOTE}" ]]; then
+    rclone copy --no-traverse --files-from "$1" "${DEST}" "$2"
+  else
+    sed "s|^|${DEST}/|" "$1" | gcloud storage cp -I "$2/"
+  fi
+}
+
+# Upload the files listed (by name) in $2 from directory $1.
+put_files() {
+  if [[ -n "${REMOTE}" ]]; then
+    local progress=()
+    [[ -t 2 ]] && progress=(--progress)
+    rclone copy "${progress[@]}" --files-from "$2" "$1" "${DEST}"
+  else
+    sed "s|^|$1/|" "$2" | gcloud storage cp -I "${@:3}" "${DEST}/"
+  fi
+}
 
 # --- Merge the index -------------------------------------------------------
 
 # The cycle's PACKAGES lists only what this cycle built. Keep the bucket's
-# latest binary of every other package in the index, as k8s-builder does.
-MERGE="$(mktemp -d "${CYCLE_DIR}/upload.XXXXXX")"
-trap 'rm -rf "${MERGE}"' EXIT
-
+# latest binary of every other selected package in the index, as
+# k8s-builder does.
 in_image() {
-  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e EXCLUDE="${EXCLUDE}" \
+  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -e EXCLUDE="${EXCLUDE}" -e INCLUDE="${INCLUDE}" \
     -v "${TARBALLS}:/new:ro" -v "${MERGE}:/m" -w /m "${IMAGE_ID}" "$@"
 }
 
@@ -166,21 +262,23 @@ for f in "${new_tarballs[@]}"; do ln -s "/new/${f##*/}" "${MERGE}/${f##*/}"; don
 carried=0
 old_count=0
 old_kept=0
-if gcloud storage cp "${DEST}/PACKAGES" "${MERGE}/PACKAGES.old" >/dev/null 2>&1; then
+if fetch_index "${MERGE}/PACKAGES.old"; then
   in_image Rscript -e '
     old <- read.dcf("PACKAGES.old", fields = c("Package", "File"))
+    pkg <- old[, "Package"]
+    include <- Sys.getenv("INCLUDE")
     exclude <- Sys.getenv("EXCLUDE")
-    dropped <- if (nzchar(exclude)) grepl(exclude, old[, "Package"]) else
-      logical(nrow(old))
+    selected <- (!nzchar(include) | grepl(include, pkg)) &
+      !(nzchar(exclude) & grepl(exclude, pkg))
     built <- sub("_.*", "", list.files(".", pattern = "[.]tar[.]gz$"))
-    keep <- !old[, "Package"] %in% built & !is.na(old[, "File"]) & !dropped
+    keep <- !pkg %in% built & !is.na(old[, "File"]) & selected
     writeLines(old[keep, "File"], "carryover.txt")
-    writeLines(as.character(sum(!dropped)), "old_kept.txt")' ||
+    writeLines(as.character(sum(selected)), "old_kept.txt")' ||
     die "Could not read the bucket's PACKAGES"
   carried="$(grep -c . "${MERGE}/carryover.txt" || true)"
   if (( carried > 0 )); then
     log "Downloading ${carried} binaries this cycle didn't build"
-    sed "s|^|${DEST}/|" "${MERGE}/carryover.txt" | gcloud storage cp -I "${MERGE}/" ||
+    fetch_files "${MERGE}/carryover.txt" "${MERGE}" ||
       die "Could not download the binaries to carry over"
   fi
   old_count="$(grep -c '^Package:' "${MERGE}/PACKAGES.old" || true)"
@@ -197,19 +295,39 @@ new_count="$(grep -c '^Package:' "${MERGE}/PACKAGES" || true)"
 (( new_count >= old_kept )) ||
   die "The merged index has ${new_count} packages, fewer than the ${old_kept} it should keep from the bucket"
 
+# Size of the files the new index lists: this cycle's and the carried over.
+upload_bytes="$(stat -c %s "${new_tarballs[@]}" | awk '{ s += $1 } END { print s + 0 }')"
+carried_bytes=0
+if (( carried > 0 )); then
+  carried_bytes="$(sed "s|^|${MERGE}/|" "${MERGE}/carryover.txt" | xargs -d '\n' stat -c %s |
+    awk '{ s += $1 } END { print s + 0 }')"
+fi
+index_bytes=$(( upload_bytes + carried_bytes ))
+gb() { awk -v b="$1" 'BEGIN { printf "%.2f GB", b / 1e9 }'; }
+
 cat >&2 <<EOF
 
 Destination:    ${DEST}/
 Account:        ${account}
-Upload:         ${#new_tarballs[@]} tarballs from this cycle
-Carried over:   ${carried} packages already in the bucket
-Excluded:       ${#skipped[@]} tarballs from this cycle, $(( old_count - old_kept )) packages from the old index
-Index:          ${new_count} packages (was ${old_count})
+Upload:         ${#new_tarballs[@]} tarballs from this cycle, $(gb "${upload_bytes}")
+Carried over:   ${carried} packages already in the bucket, $(gb "${carried_bytes}")
+Left out:       ${#skipped[@]} tarballs from this cycle, $(( old_count - old_kept )) packages from the old index
+Index:          ${new_count} packages (was ${old_count}), $(gb "${index_bytes}")
 
 EOF
 
-for f in "${exclude_files[@]}"; do log "Exclude file: ${f}"; done
-for name in "${skipped[@]}"; do log "Excluded: ${name}"; done
+for f in "${pattern_files[@]}"; do log "Pattern file: ${f}"; done
+if (( ${#skipped[@]} > 0 && ${#skipped[@]} <= 50 )); then
+  for name in "${skipped[@]}"; do log "Left out: ${name}"; done
+elif (( ${#skipped[@]} > 50 )); then
+  printf '%s\n' "${skipped[@]}" > "${CYCLE_DIR}/upload-left-out.txt"
+  log "Left out ${#skipped[@]} tarballs; see ${CYCLE_DIR}/upload-left-out.txt"
+fi
+
+if [[ -n "${max_gb}" ]] &&
+  awk -v b="${index_bytes}" -v m="${max_gb}" 'BEGIN { exit !(b > m * 1e9) }'; then
+  die "The index lists $(gb "${index_bytes}"), more than --max-gb ${max_gb}"
+fi
 
 if (( dry_run )); then
   log "Dry run; nothing uploaded"
@@ -224,12 +342,18 @@ fi
 # --- Upload ----------------------------------------------------------------
 
 # Tarballs first and the index last, so the index never lists a missing file.
+printf '%s\n' "${new_tarballs[@]##*/}" > "${MERGE}/upload.txt"
+printf '%s\n' PACKAGES PACKAGES.gz PACKAGES.rds > "${MERGE}/index.txt"
 log "Uploading ${#new_tarballs[@]} tarballs"
-gcloud storage cp "${new_tarballs[@]}" "${DEST}/" || die "Tarball upload failed; the index was not changed"
+put_files "${TARBALLS}" "${MERGE}/upload.txt" ||
+  die "Tarball upload failed; the index was not changed"
 log "Uploading the index"
-gcloud storage cp --cache-control=no-cache \
-  "${MERGE}/PACKAGES" "${MERGE}/PACKAGES.gz" "${MERGE}/PACKAGES.rds" "${DEST}/" ||
+put_files "${MERGE}" "${MERGE}/index.txt" --cache-control=no-cache ||
   die "Index upload failed; the tarballs are uploaded, so rerun to retry"
 
 printf '%s %s %s\n' "$(date '+%F %T %Z')" "${account}" "${DEST}" >> "${CYCLE_DIR}/uploads.log"
-log "Done: https://storage.googleapis.com/${DEST#gs://}/"
+if [[ -n "${REMOTE}" ]]; then
+  log "Done: ${DEST}/"
+else
+  log "Done: https://storage.googleapis.com/${DEST#gs://}/"
+fi

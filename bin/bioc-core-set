@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""bioc-core-set - Choose a core set of Bioconductor packages that fits a size limit.
+
+Ranks Bioconductor software packages by download score (distinct downloaders
+over the last 12 months, from bioconductor.org/packages/stats) and, from the
+top, adds each package with the Bioconductor packages it needs to install
+(Depends, Imports, LinkingTo, followed through CRAN packages too). It stops
+at the first package that would take the total over the limit, so the set is
+always "the top N packages and their dependencies".
+
+Only Bioconductor packages (software, annotation, experiment data, workflows
+and books for the cycle's Bioconductor version) are listed; CRAN packages are
+left out and don't count towards the limit. Sizes are those of the cycle's
+tarballs. Packages matching --exclude-from patterns are never added, even as
+dependencies.
+
+The output is a pattern file for `bioc-upload --include-from`.
+
+Usage:
+  bioc-core-set [--max-gb N] [--exclude-from FILE] [--output FILE] CYCLE_DIR
+
+  --max-gb N           Size limit in GB (10^9 bytes; default 9)
+  --exclude-from FILE  Patterns of packages never to add (bioc-upload format)
+  --output FILE        Where to write the list (default: standard output)
+"""
+
+import argparse
+import fnmatch
+import os
+import re
+import sys
+import urllib.request
+from datetime import date
+
+BIOC = "https://bioconductor.org/packages"
+REPOS = ["bioc", "data/annotation", "data/experiment", "workflows", "books"]
+
+
+def fetch(url):
+    # bioconductor.org refuses Python's default User-Agent.
+    req = urllib.request.Request(url, headers={"User-Agent": "bioc-core-set"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read().decode("utf-8")
+
+
+def read_dcf(text):
+    """Records of a PACKAGES file as dicts."""
+    records = []
+    for block in text.split("\n\n"):
+        rec, key = {}, None
+        for line in block.splitlines():
+            if line[:1].isspace() and key:
+                rec[key] += " " + line.strip()
+            elif ":" in line:
+                key, value = line.split(":", 1)
+                rec[key] = value.strip()
+        if "Package" in rec:
+            records.append(rec)
+    return records
+
+
+def read_patterns(path):
+    """Globs, or regexes after re:, as in bioc-upload."""
+    pats = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("re:"):
+                pats.append(re.compile(line[3:]))
+            else:
+                pats.append(re.compile(fnmatch.translate(line)))
+    return pats
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cycle_dir")
+    ap.add_argument("--max-gb", type=float, default=9.0)
+    ap.add_argument("--exclude-from")
+    ap.add_argument("--output")
+    args = ap.parse_args()
+
+    tarballs = os.path.join(args.cycle_dir, "data", "tarballs")
+    with open(os.path.join(args.cycle_dir, "bioc_version")) as f:
+        version = f.read().strip()
+    limit = args.max_gb * 1e9
+    excludes = read_patterns(args.exclude_from) if args.exclude_from else []
+
+    def excluded(p):
+        return any(x.search(p) for x in excludes)
+
+    with open(os.path.join(tarballs, "PACKAGES")) as f:
+        db = {r["Package"]: r for r in read_dcf(f.read())}
+    size = {}
+    for p, r in db.items():
+        path = os.path.join(tarballs, r.get("File", ""))
+        if r.get("File") and os.path.exists(path):
+            size[p] = os.path.getsize(path)
+
+    bioc = set()
+    for repo in REPOS:
+        url = f"{BIOC}/{version}/{repo}/src/contrib/PACKAGES"
+        bioc.update(r["Package"] for r in read_dcf(fetch(url)))
+    scores = []
+    for line in fetch(f"{BIOC}/stats/bioc/bioc_pkg_scores.tab").splitlines()[1:]:
+        p, s = line.split("\t")
+        scores.append((int(s), p))
+    scores.sort(key=lambda x: (-x[0], x[1]))
+
+    def deps(p):
+        out = []
+        for field in ("Depends", "Imports", "LinkingTo"):
+            for d in db.get(p, {}).get(field, "").split(","):
+                d = re.sub(r"\(.*", "", d).strip()
+                if d and d != "R" and d in size and not excluded(d):
+                    out.append(d)
+        return out
+
+    def closure(p):
+        seen, stack = set(), [p]
+        while stack:
+            q = stack.pop()
+            if q not in seen:
+                seen.add(q)
+                stack.extend(deps(q))
+        return {q for q in seen if q in bioc}
+
+    chosen, total, top, last, stopped = set(), 0, 0, None, None
+    for s, p in scores:
+        if p not in size or p not in bioc or excluded(p):
+            continue
+        new = closure(p) - chosen
+        add = sum(size[q] for q in new)
+        if total + add > limit:
+            stopped = (p, s, add)
+            break
+        chosen |= new
+        total += add
+        top += 1
+        last = (p, s)
+
+    lines = [
+        f"# Core Bioconductor {version} packages for bioc-upload --include-from,",
+        f"# written by bin/bioc-core-set on {date.today()} from",
+        f"# {os.path.basename(os.path.abspath(args.cycle_dir))}.",
+        "#",
+        f"# The {top} most downloaded Bioconductor software packages and the",
+        "# Bioconductor packages they need to install; CRAN packages are left out.",
+        f"# {len(chosen)} packages, {total / 1e9:.2f} GB (limit {args.max_gb:g} GB).",
+    ]
+    if last:
+        lines.append(f"# Lowest download score included: {last[1]} ({last[0]}).")
+    if stopped:
+        lines.append(f"# Stopped at {stopped[0]} (score {stopped[1]}), which would add "
+                     f"{stopped[2] / 1e9:.2f} GB.")
+    if excludes:
+        lines.append(f"# Never added: patterns in {args.exclude_from}.")
+    lines.append("")
+    lines += sorted(chosen, key=str.lower)
+    text = "\n".join(lines) + "\n"
+
+    if args.output:
+        with open(args.output, "w") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+    print(f"{len(chosen)} packages ({top} top-ranked software packages and their "
+          f"dependencies), {total / 1e9:.2f} GB", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
