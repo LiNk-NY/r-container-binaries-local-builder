@@ -43,15 +43,21 @@ BUILD_CPU_SHARES="${BUILD_CPU_SHARES:-}"       # e.g. 2; empty = default
 BUILD_RUNIVERSE="${BUILD_RUNIVERSE:-1}"
 [[ "${BUILD_RUNIVERSE}" =~ ^[01]$ ]] ||
   { echo "BUILD_RUNIVERSE must be 0 or 1" >&2; exit 1; }
+# Site root of a local Bioconductor mirror (bioc-mirror-index's mirror-sync)
+# to take Bioconductor software sources from; read by `start` only and kept
+# in cycle.env. Empty = download them from bioconductor.org.
+BIOC_MIRROR="${BIOC_MIRROR:-}"
 
 usage() {
   cat <<'EOF'
 Usage: bioc-build <command> [options]
 
 Commands:
-  start [--only PKG,...] [--no-pull] [--no-run] IMAGE
+  start [--only PKG,...] [--mirror DIR] [--no-pull] [--no-run] IMAGE
                          Create a cycle for IMAGE, compute the dependency
-                         graph, then run it (unless --no-run).
+                         graph, then run it (unless --no-run). --mirror
+                         takes Bioconductor software sources from the local
+                         mirror at DIR (default: $BIOC_MIRROR).
   run CYCLE_DIR          Run or resume a cycle until it finishes, then index.
   status CYCLE_DIR       Show progress and running builds.
   stop CYCLE_DIR         Stop the driver and remove running build containers.
@@ -64,6 +70,7 @@ Commands:
 
 Environment:
   BIOC_BUILD_ROOT        Where cycles are created (default ~/bioc-builds)
+  BIOC_MIRROR            Local Bioconductor mirror for `start` (default: none)
   MAX_JOBS               Concurrent builds (default: min(2/3 of CPUs, RAM GiB / 4))
   BUILD_TIMEOUT_SECONDS  Per-build time limit (default 3600)
   BUILD_ATTEMPTS         Attempts per package (default 2)
@@ -116,14 +123,24 @@ load_cycle() {
   CYCLE_DIR="$(cd "$1" && pwd)"
   DATA_DIR="${CYCLE_DIR}/data"
   LOGS="${CYCLE_DIR}/logs"
+  MIRROR_DIR=""   # cycles created before --mirror existed don't set it
   # shellcheck source=/dev/null
   source "${CYCLE_DIR}/cycle.env"
 }
 
+# docker run arguments that mount the cycle's mirror, if it has one, read-only
+# at /bioc-mirror. pod/*.R then take BioCsoft from there.
+mirror_args() {
+  [[ -z "${MIRROR_DIR}" ]] ||
+    printf '%s\0' -v "${MIRROR_DIR}:/bioc-mirror:ro" -e BIOC_MIRROR=/bioc-mirror
+}
+
 # Run a one-off command in the cycle's image with the data directory mounted.
 run_in_image() {
+  local mirror=()
+  mapfile -d '' mirror < <(mirror_args)
   dk run --rm --label "bioc.cycle=${CYCLE_ID}" --label bioc.role=helper \
-    -v "${DATA_DIR}:/mnt" "${IMAGE_ID}" "$@"
+    -v "${DATA_DIR}:/mnt" "${mirror[@]}" "${IMAGE_ID}" "$@"
 }
 
 build_containers() {
@@ -156,6 +173,9 @@ dispatch() {
     --label "bioc.pkg=${pkg}" -e "PKG=${pkg}"
     -e "BUILD_NCPUS=${ncpus}" -e "BUILD_RUNIVERSE=${BUILD_RUNIVERSE}"
     -v "${DATA_DIR}:/mnt")
+  local mirror=()
+  mapfile -d '' mirror < <(mirror_args)
+  args+=("${mirror[@]}")
   # Equal --memory-swap makes the cap strict (no extra swap on top).
   [[ -z "${BUILD_MEMORY_LIMIT}" ]] ||
     args+=(--memory "${BUILD_MEMORY_LIMIT}" --memory-swap "${BUILD_MEMORY_LIMIT}")
@@ -288,9 +308,11 @@ find_ready() {
 
 cmd_start() {
   local only="" pull=1 run=1
+  MIRROR_DIR="${BIOC_MIRROR}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --only) only="${2:?--only needs a value}"; shift 2 ;;
+      --mirror) MIRROR_DIR="${2:?--mirror needs a directory}"; shift 2 ;;
       --no-pull) pull=0; shift ;;
       --no-run) run=0; shift ;;
       -*) die "Unknown option: $1" ;;
@@ -298,6 +320,11 @@ cmd_start() {
     esac
   done
   local image="${1:?IMAGE is required}"
+  if [[ -n "${MIRROR_DIR}" ]]; then
+    [[ -d "${MIRROR_DIR}/packages" ]] ||
+      die "Not a Bioconductor mirror (no packages/ directory): ${MIRROR_DIR}"
+    MIRROR_DIR="$(cd "${MIRROR_DIR}" && pwd)"
+  fi
 
   if (( pull )); then
     log "Pulling ${image}"
@@ -320,11 +347,21 @@ cmd_start() {
   [[ ! -e "${CYCLE_DIR}" ]] || die "Already exists: ${CYCLE_DIR}"
   mkdir -p "${DATA_DIR}/.scripts" "${LOGS}"
   cp "${REPO_DIR}"/pod/* "${DATA_DIR}/.scripts/"
-  printf 'CYCLE_ID=%q\nIMAGE=%q\nIMAGE_ID=%q\n' "${CYCLE_ID}" "${image}" "${IMAGE_ID}" \
-    > "${CYCLE_DIR}/cycle.env"
+  printf 'CYCLE_ID=%q\nIMAGE=%q\nIMAGE_ID=%q\nMIRROR_DIR=%q\n' \
+    "${CYCLE_ID}" "${image}" "${IMAGE_ID}" "${MIRROR_DIR}" > "${CYCLE_DIR}/cycle.env"
   touch "${LOGS}"/{dispatched,successful,failed}-packages.txt
 
   log "Created cycle ${CYCLE_DIR}"
+  if [[ -n "${MIRROR_DIR}" ]]; then
+    # Which mirror state this cycle builds from (written by mirror-sync).
+    if [[ -f "${MIRROR_DIR}/.mirror-sync/last-sync" ]]; then
+      cp "${MIRROR_DIR}/.mirror-sync/last-sync" "${CYCLE_DIR}/mirror-sync.txt"
+      log "Bioconductor sources from ${MIRROR_DIR}" \
+        "(synced $(sed -n 's/^time=//p' "${CYCLE_DIR}/mirror-sync.txt"))"
+    else
+      log "Bioconductor sources from ${MIRROR_DIR} (no mirror-sync record)"
+    fi
+  fi
   log "Computing the dependency graph"
   run_in_image Rscript /mnt/.scripts/deps_json.R \
     --biocdeps=/mnt/biocdeps.json --uniquedeps=/mnt/uniquedeps.json \
@@ -410,6 +447,7 @@ cmd_status() {
   echo "Cycle:  ${CYCLE_ID}"
   # shellcheck disable=SC2153  # IMAGE comes from cycle.env
   echo "Image:  ${IMAGE}"
+  echo "Mirror: ${MIRROR_DIR:-none (bioconductor.org)}"
   echo "Driver: $(flock -n "${CYCLE_DIR}/.lock" true 2>/dev/null && echo "not running" || echo running)"
   [[ ! -f "${CYCLE_DIR}/cycle_complete_time" ]] ||
     echo "Indexed: $(cat "${CYCLE_DIR}/cycle_complete_time"), $(cat "${CYCLE_DIR}/indexed_packages_count") packages"
