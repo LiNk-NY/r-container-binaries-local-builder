@@ -13,7 +13,10 @@ uniquedeps <- userargs$uniquedeps
     inst[inst[, "Priority"] %in% "base", "Package"]
 }
 exclude <- .exlude_packages()
-db <- available.packages(repos = BiocManager::repositories())
+# BioCsoft comes from the local mirror when bioc-build mounts one.
+source("/mnt/.scripts/bioc_repos.R")
+repos <- bioc_repositories()
+db <- available.packages(repos = repos)
 
 # Get Bioc version directly
 biocver <- as.character(BiocManager::version())
@@ -31,7 +34,7 @@ if (is.na(container_name) || container_name == "") {
 }
 writeLines(container_name, "/mnt/container_name")
 
-softpkgs <- available.packages(repos = BiocManager::repositories()["BioCsoft"])[,1]
+softpkgs <- available.packages(repos = repos["BioCsoft"])[,1]
 # annpkgs <- available.packages(repos = BiocManager::repositories()["BioCann"])[,1]
 # exppkgs <- available.packages(repos = BiocManager::repositories()["BioCexp"])[,1]
 # wkflpkgs <- available.packages(repos = BiocManager::repositories()["BioCworkflows"])[,1]

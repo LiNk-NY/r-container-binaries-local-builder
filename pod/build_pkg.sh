@@ -13,7 +13,8 @@
 # Input: the PKG environment variable, and optionally BUILD_NCPUS (cores
 # for parallel dependency installs and make -j; default 1) and
 # BUILD_RUNIVERSE (0 turns off R-universe CRAN binaries on R-devel;
-# default 1).
+# default 1), and BIOC_MIRROR (a local Bioconductor mirror mounted by
+# bioc-build; Bioconductor software sources then come from it).
 
 set -euxo pipefail
 shopt -s nullglob
@@ -101,12 +102,24 @@ time Rscript -e '
       message("No R-universe CRAN binaries at ", runiverse, "; CRAN packages install from source")
     }
   }
+  # With a local mirror, every Bioconductor software package (this one and
+  # its dependencies) comes from the mirror: pass the package database of
+  # the repositories with BioCsoft replaced, so install.packages() never
+  # looks at bioconductor.org for software packages. NULL is the default.
+  avail <- NULL
+  if (nzchar(Sys.getenv("BIOC_MIRROR"))) {
+    source("/mnt/.scripts/bioc_repos.R")
+    repos <- bioc_repositories()
+    message("Bioconductor software sources from ", repos[["BioCsoft"]])
+    avail <- available.packages(repos = repos)
+  }
   # Strong dependencies only (Depends, Imports, LinkingTo). The source
   # tarball already has its vignettes built, and install runs no tests or
   # examples, so Suggests are not needed to build the binary.
   BiocManager::install(
     pkg, INSTALL_opts = "--build", update = TRUE, quiet = FALSE,
-    dependencies = NA, force = TRUE, keep_outputs = TRUE
+    dependencies = NA, force = TRUE, keep_outputs = TRUE,
+    available = avail
   )
   ok <- pkg %in% rownames(installed.packages(lib.loc = tmp))
   q(status = if (ok) 0L else 1L)

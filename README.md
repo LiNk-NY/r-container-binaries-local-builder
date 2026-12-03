@@ -58,7 +58,7 @@ To serve it as a full repository (`repos = ...`), copy or link it to
 ## Commands
 
 ```
-bioc-build start [--only PKG,...] [--no-pull] [--no-run] IMAGE
+bioc-build start [--only PKG,...] [--mirror DIR] [--no-pull] [--no-run] IMAGE
 bioc-build run CYCLE_DIR          # run or resume until finished, then index
 bioc-build status CYCLE_DIR       # progress and running builds
 bioc-build stop CYCLE_DIR         # stop the driver and remove running builds
@@ -71,6 +71,8 @@ bioc-build list
   dependencies (useful for testing). The full graph is kept as
   `biocdeps.full.json`.
 - `--no-pull` uses a local image as is.
+- `--mirror DIR` takes Bioconductor software sources from a local mirror
+  (see [Building from a local mirror](#building-from-a-local-mirror)).
 - `stop` then `run` resumes a cycle. Builds that were interrupted are
   started again. The same happens after a reboot.
 - `clean` deletes the shared library and staging files (the bulk of the disk
@@ -84,6 +86,7 @@ bioc-build list
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BIOC_BUILD_ROOT` | `~/bioc-builds` | Where cycle directories are created |
+| `BIOC_MIRROR` | none | Local Bioconductor mirror for `start`, as with `--mirror` |
 | `MAX_JOBS` | min(2/3 of CPUs, RAM GiB / 4) | Concurrent builds |
 | `BUILD_TIMEOUT_SECONDS` | 3600 | A build running longer is killed (BBS `INSTALL` timeout) |
 | `BUILD_ATTEMPTS` | 2 | Attempts per package before it is marked failed |
@@ -113,7 +116,8 @@ by stopping the cycle and running it again.
 
 ```
 <cycle>/
-├── cycle.env                 # cycle ID, image, pinned image ID
+├── cycle.env                 # cycle ID, image, pinned image ID, mirror
+├── mirror-sync.txt           # with --mirror: the mirror's last-sync record
 ├── biocdeps.json             # dependency graph (Bioconductor software only)
 ├── uniquedeps.json
 ├── bioc_version  r_version  container_name
@@ -267,6 +271,54 @@ journalctl --user -fu bioc-build-devel
 For the service to keep running after you log out, enable lingering once
 with `loginctl enable-linger`.
 
+## Building from a local mirror
+
+By default each build downloads its Bioconductor sources from
+bioconductor.org. With `--mirror DIR` (or `BIOC_MIRROR=DIR`), a cycle
+takes every Bioconductor software package, both the one being built and
+its Bioconductor dependencies, from a local mirror instead. `DIR` is the
+site root that
+[bioc-mirror-index](https://github.com/LiNk-NY/bioc-mirror-index)'s
+`mirror-sync` writes to: it must hold
+`packages/<bioc_version>/bioc/src/contrib/PACKAGES` for the image's
+Bioconductor version. The mirror's code index is built from the same
+tarballs, so binaries and index match.
+
+```bash
+# On the server: a source-only mirror of release and devel
+DEST=~/bioc-mirror REPOS=bioc INCLUDE='/src/contrib/' \
+    ~/bioc-mirror-index/bin/mirror-sync
+
+bin/bioc-tmux start --mirror ~/bioc-mirror \
+    ghcr.io/bioconductor/bioconductor_docker:devel
+```
+
+How it works:
+
+- The mirror is mounted read-only at `/bioc-mirror` in every container of
+  the cycle. Its path is saved in `cycle.env`, so `run` uses the same
+  mirror after a stop or a reboot.
+- `pod/bioc_repos.R` replaces the `BioCsoft` repository with
+  `file:///bioc-mirror/packages/<bioc_version>/bioc`, for both the
+  dependency graph (`deps_json.R`) and the builds (`build_pkg.sh`).
+  `getOption("repos")` can't replace a Bioconductor repository, so
+  `build_pkg.sh` passes the package database to
+  `BiocManager::install(available = ...)`, which hands it to
+  `install.packages()`.
+- Only `BioCsoft` comes from the mirror. CRAN (or R-universe),
+  annotation and experiment-data packages still come from their usual
+  repositories.
+- `start` copies the mirror's `.mirror-sync/last-sync` to
+  `mirror-sync.txt` in the cycle directory, as a record of which mirror
+  state the cycle built from.
+
+Each build installs whatever version the mirror's `PACKAGES` lists at that
+moment. A sync during a cycle (for example from a nightly cron) can
+therefore change versions partway through. bioconductor.org changes
+during a cycle in the same way. `mirror-sync.txt` records the mirror's
+state when the cycle started. To build exactly one mirror state, pause
+the sync until the cycle finishes.
+
 ## Uploading to the Bioconductor bucket
 
 Only authorized users can do this: it needs write access to the
@@ -412,7 +464,8 @@ upload-exclude.txt         # packages bioc-upload --exclude-from leaves out
 upload-core-3.24.txt       # 3.24 core set for bioc-upload --include-from
 lib/find_ready_pkgs.py     # picks packages whose deps are built (unchanged from k8s-builder)
 lib/cycle_status.py        # progress and completion check
-pod/deps_json.R            # dependency graph (unchanged from k8s-builder)
+pod/deps_json.R            # dependency graph (from k8s-builder; BioCsoft can come from a mirror)
+pod/bioc_repos.R           # Bioconductor repositories, with BioCsoft from a local mirror
 pod/build_pkg.sh           # runs in each build container
 pod/index.sh               # writes PACKAGES
 ```
