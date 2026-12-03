@@ -84,6 +84,12 @@ Environment:
   BUILD_RUNIVERSE        On R-devel images, use R-universe CRAN binaries
                          when available (default 1; 0 = from source)
   POLL_SECONDS           Driver poll interval (default 30)
+  TERRA_R_PLATFORM, TERRA_R_PLATFORM_BINARY_VERSION
+                         Read by `start` and passed into every container of
+                         the cycle, for images that don't set them (e.g.
+                         AnVIL). TERRA_R_PLATFORM names the cycle's binaries
+                         (container_name), unless the image sets
+                         BIOCONDUCTOR_NAME
   DOCKER                 Container CLI (default docker)
 EOF
 }
@@ -124,6 +130,8 @@ load_cycle() {
   DATA_DIR="${CYCLE_DIR}/data"
   LOGS="${CYCLE_DIR}/logs"
   MIRROR_DIR=""   # cycles created before --mirror existed don't set it
+  # The cycle's container variables come from cycle.env, not the shell.
+  unset "${CYCLE_ENV_VARS[@]}"
   # shellcheck source=/dev/null
   source "${CYCLE_DIR}/cycle.env"
 }
@@ -135,12 +143,26 @@ mirror_args() {
     printf '%s\0' -v "${MIRROR_DIR}:/bioc-mirror:ro" -e BIOC_MIRROR=/bioc-mirror
 }
 
+# Variables that `start` records in cycle.env and that every container of
+# the cycle gets. BiocManager finds container binaries through them; images
+# such as AnVIL's don't set them.
+CYCLE_ENV_VARS=(TERRA_R_PLATFORM TERRA_R_PLATFORM_BINARY_VERSION)
+
+# docker run -e options for the cycle's container variables that are set.
+cycle_env_args() {
+  local v
+  for v in "${CYCLE_ENV_VARS[@]}"; do
+    [[ -z "${!v:-}" ]] || printf '%s\0' -e "${v}=${!v}"
+  done
+}
+
 # Run a one-off command in the cycle's image with the data directory mounted.
 run_in_image() {
-  local mirror=()
+  local mirror=() envargs=()
   mapfile -d '' mirror < <(mirror_args)
+  mapfile -d '' envargs < <(cycle_env_args)
   dk run --rm --label "bioc.cycle=${CYCLE_ID}" --label bioc.role=helper \
-    -v "${DATA_DIR}:/mnt" "${mirror[@]}" "${IMAGE_ID}" "$@"
+    "${envargs[@]}" -v "${DATA_DIR}:/mnt" "${mirror[@]}" "${IMAGE_ID}" "$@"
 }
 
 build_containers() {
@@ -173,9 +195,10 @@ dispatch() {
     --label "bioc.pkg=${pkg}" -e "PKG=${pkg}"
     -e "BUILD_NCPUS=${ncpus}" -e "BUILD_RUNIVERSE=${BUILD_RUNIVERSE}"
     -v "${DATA_DIR}:/mnt")
-  local mirror=()
+  local mirror=() envargs=()
   mapfile -d '' mirror < <(mirror_args)
-  args+=("${mirror[@]}")
+  mapfile -d '' envargs < <(cycle_env_args)
+  args+=("${mirror[@]}" "${envargs[@]}")
   # Equal --memory-swap makes the cap strict (no extra swap on top).
   [[ -z "${BUILD_MEMORY_LIMIT}" ]] ||
     args+=(--memory "${BUILD_MEMORY_LIMIT}" --memory-swap "${BUILD_MEMORY_LIMIT}")
@@ -347,8 +370,14 @@ cmd_start() {
   [[ ! -e "${CYCLE_DIR}" ]] || die "Already exists: ${CYCLE_DIR}"
   mkdir -p "${DATA_DIR}/.scripts" "${LOGS}"
   cp "${REPO_DIR}"/pod/* "${DATA_DIR}/.scripts/"
-  printf 'CYCLE_ID=%q\nIMAGE=%q\nIMAGE_ID=%q\nMIRROR_DIR=%q\n' \
-    "${CYCLE_ID}" "${image}" "${IMAGE_ID}" "${MIRROR_DIR}" > "${CYCLE_DIR}/cycle.env"
+  {
+    printf 'CYCLE_ID=%q\nIMAGE=%q\nIMAGE_ID=%q\nMIRROR_DIR=%q\n' \
+      "${CYCLE_ID}" "${image}" "${IMAGE_ID}" "${MIRROR_DIR}"
+    local v
+    for v in "${CYCLE_ENV_VARS[@]}"; do
+      [[ -z "${!v:-}" ]] || printf '%s=%q\n' "${v}" "${!v}"
+    done
+  } > "${CYCLE_DIR}/cycle.env"
   touch "${LOGS}"/{dispatched,successful,failed}-packages.txt
 
   log "Created cycle ${CYCLE_DIR}"

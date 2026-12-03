@@ -98,6 +98,7 @@ bioc-build list
 | `BUILD_RUNIVERSE` | 1 | On R-devel images, install CRAN dependencies as [R-universe](https://cran.r-universe.dev) binaries when it has them for the image's distro, architecture and R version (P3M has no R-devel binaries). `0` installs them from source |
 | `POLL_SECONDS` | 30 | How often the driver checks builds |
 | `DOCKER` | `docker` | Container CLI command |
+| `TERRA_R_PLATFORM`, `TERRA_R_PLATFORM_BINARY_VERSION` | none | Passed into every container of the cycle, for images that don't set them; see [Example: an AnVIL image](#example-an-anvil-image). Read by `start` and kept in `cycle.env` |
 
 To run builds at low priority, set both `BUILD_NICE=19` and
 `BUILD_CPU_SHARES=2`. Under cgroup v2 every container is its own cgroup, and
@@ -256,6 +257,50 @@ bin/bioc-tmux --session bioc-3-24 run ~/bioc-builds/<cycle>
 
 The binaries and the `PACKAGES` index end up in
 `~/bioc-builds/<cycle>/data/tarballs/`.
+
+### Example: an AnVIL image
+
+BiocManager looks for container binaries at
+`https://bioconductor.org/packages/<bioc_version>/container-binaries/<platform>/`.
+It takes `<platform>` from `BIOCONDUCTOR_NAME` when the image sets
+`BIOCONDUCTOR_DOCKER_VERSION`, and otherwise from `TERRA_R_PLATFORM`, with
+`TERRA_R_PLATFORM_BINARY_VERSION` as the version. That version's
+major.minor must match `BiocManager::version()`.
+
+The AnVIL RStudio images, such as
+`ghcr.io/anvilproject/anvil-rstudio-r46:3.23.1`, set neither pair. They are
+built on Terra's base image (Ubuntu 22.04) rather than on
+`bioconductor_docker` (Ubuntu 24.04), so they can't use the
+`bioconductor_docker` binaries and need their own. Set the two Terra
+variables when starting the cycle: `start` records them in `cycle.env`,
+passes them into every container, and the cycle's `container_name` becomes
+`TERRA_R_PLATFORM`.
+
+```bash
+ssh supermicro
+cd ~/r-container-binaries-local-builder
+export BIOC_BUILD_ROOT=~/bioc-builds MAX_JOBS=48 BUILD_NCPUS=4 \
+       BUILD_MEMORY_LIMIT=32g BUILD_NICE=19 BUILD_CPU_SHARES=2 \
+       TERRA_R_PLATFORM=anvil-rstudio-r46 TERRA_R_PLATFORM_BINARY_VERSION=3.23
+bin/bioc-tmux --session bioc-anvil-3-23 start \
+    ghcr.io/anvilproject/anvil-rstudio-r46:3.23.1
+cat ~/bioc-builds/<cycle>/container_name   # anvil-rstudio-r46
+```
+
+`bioc-upload` then uploads to
+`gs://bioconductor-packages/3.23/container-binaries/anvil-rstudio-r46/`.
+For BiocManager to use the binaries, the image (or the user's
+`~/.Renviron`) needs the same two variables:
+
+```
+TERRA_R_PLATFORM=anvil-rstudio-r46
+TERRA_R_PLATFORM_BINARY_VERSION=3.23
+```
+
+`BiocManager::containerRepository()` then returns the repository. Keep the
+platform name for one OS and system library set: if a later image of the
+same Bioconductor version moves to another Ubuntu release, rebuild, or use a
+new name.
 
 Alternatively, run it as a transient systemd user service, with its output
 in the journal. Transient units don't survive a reboot either, so resume
