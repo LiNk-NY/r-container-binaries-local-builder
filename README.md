@@ -95,6 +95,7 @@ bioc-build list
 | `BUILD_CPU_LIMIT` | `BUILD_NCPUS` if above 1, else none | `docker run --cpus` for each build; set to an empty string for no cap |
 | `BUILD_NICE` | none | Run each build under `nice -n` (e.g. `19`) |
 | `BUILD_CPU_SHARES` | none | `docker run --cpu-shares` for each build; `2` gives the lowest CPU weight |
+| `BUILD_P3M` | 1 | On release images whose CRAN repository serves only sources (the AnVIL images use `cloud.r-project.org`), install CRAN dependencies as [P3M](https://p3m.dev) binaries for the image's Ubuntu codename (`/etc/os-release`). Binaries still need their runtime libraries in the image. `0` keeps the image's CRAN repository |
 | `BUILD_RUNIVERSE` | 1 | On R-devel images, install CRAN dependencies as [R-universe](https://cran.r-universe.dev) binaries when it has them for the image's distro, architecture and R version (P3M has no R-devel binaries). `0` installs them from source |
 | `POLL_SECONDS` | 30 | How often the driver checks builds |
 | `DOCKER` | `docker` | Container CLI command |

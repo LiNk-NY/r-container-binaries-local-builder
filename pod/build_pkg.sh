@@ -13,7 +13,8 @@
 # Input: the PKG environment variable, and optionally BUILD_NCPUS (cores
 # for parallel dependency installs and make -j; default 1) and
 # BUILD_RUNIVERSE (0 turns off R-universe CRAN binaries on R-devel;
-# default 1), and BIOC_MIRROR (a local Bioconductor mirror mounted by
+# default 1), BUILD_P3M (0 turns off P3M CRAN binaries on release images
+# with a source-only CRAN repository; default 1), and BIOC_MIRROR (a local Bioconductor mirror mounted by
 # bioc-build; Bioconductor software sources then come from it).
 
 set -euxo pipefail
@@ -81,10 +82,30 @@ time Rscript -e '
   # this distro, architecture and R version (on equal versions the first
   # repo wins). Same check as bioconductor_docker PR #149.
   # BUILD_RUNIVERSE=0 turns this off.
+  osr <- readLines("/etc/os-release")
+  codename <- sub("^VERSION_CODENAME=", "", grep("^VERSION_CODENAME=", osr, value = TRUE))
+  # Some release images point CRAN at a source-only repository (the AnVIL
+  # images use cloud.r-project.org), so every CRAN dependency compiles and
+  # needs -dev libraries the image may lack. P3M serves CRAN binaries for
+  # each Ubuntu release: use the one for this image'"'"'s codename. P3M picks
+  # binaries by the HTTP user agent, so set the one it documents.
+  # BUILD_P3M=0 turns this off.
+  cran <- getOption("repos")[["CRAN"]]
+  if (!grepl("devel", R.version$status) && !grepl("__linux__", cran) &&
+      length(codename) == 1L && nzchar(codename) &&
+      Sys.getenv("BUILD_P3M", "1") != "0") {
+    p3m <- sprintf("https://p3m.dev/cran/__linux__/%s/latest", codename)
+    repos <- getOption("repos")
+    repos[["CRAN"]] <- p3m
+    options(
+      repos = repos,
+      HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(), paste(getRversion(),
+        R.version[["platform"]], R.version[["arch"]], R.version[["os"]]))
+    )
+    message("Using P3M CRAN binaries: ", p3m, " (image CRAN: ", cran, ")")
+  }
   if (grepl("devel", R.version$status) &&
       Sys.getenv("BUILD_RUNIVERSE", "1") != "0") {
-    osr <- readLines("/etc/os-release")
-    codename <- sub("^VERSION_CODENAME=", "", grep("^VERSION_CODENAME=", osr, value = TRUE))
     majmin <- paste(R.version$major, sub("\\..*", "", R.version$minor), sep = ".")
     runiverse <- sprintf(
       "https://cran.r-universe.dev/bin/linux/%s-%s/%s",

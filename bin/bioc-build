@@ -43,6 +43,12 @@ BUILD_CPU_SHARES="${BUILD_CPU_SHARES:-}"       # e.g. 2; empty = default
 BUILD_RUNIVERSE="${BUILD_RUNIVERSE:-1}"
 [[ "${BUILD_RUNIVERSE}" =~ ^[01]$ ]] ||
   { echo "BUILD_RUNIVERSE must be 0 or 1" >&2; exit 1; }
+# On release images whose CRAN repository serves only sources (the AnVIL
+# images use cloud.r-project.org), install CRAN dependencies as P3M binaries
+# for the image's Ubuntu codename. 0 keeps the image's CRAN repository.
+BUILD_P3M="${BUILD_P3M:-1}"
+[[ "${BUILD_P3M}" =~ ^[01]$ ]] ||
+  { echo "BUILD_P3M must be 0 or 1" >&2; exit 1; }
 # Site root of a local Bioconductor mirror (bioc-mirror-index's mirror-sync)
 # to take Bioconductor software sources from; read by `start` only and kept
 # in cycle.env. Empty = download them from bioconductor.org.
@@ -83,6 +89,9 @@ Environment:
   BUILD_CPU_SHARES       docker --cpu-shares per build (default: none)
   BUILD_RUNIVERSE        On R-devel images, use R-universe CRAN binaries
                          when available (default 1; 0 = from source)
+  BUILD_P3M              On release images with a source-only CRAN
+                         repository, use P3M CRAN binaries for the image's
+                         Ubuntu codename (default 1; 0 = image's CRAN)
   POLL_SECONDS           Driver poll interval (default 30)
   TERRA_R_PLATFORM, TERRA_R_PLATFORM_BINARY_VERSION
                          Read by `start` and passed into every container of
@@ -194,6 +203,7 @@ dispatch() {
     --label "bioc.cycle=${CYCLE_ID}" --label bioc.role=build
     --label "bioc.pkg=${pkg}" -e "PKG=${pkg}"
     -e "BUILD_NCPUS=${ncpus}" -e "BUILD_RUNIVERSE=${BUILD_RUNIVERSE}"
+    -e "BUILD_P3M=${BUILD_P3M}"
     -v "${DATA_DIR}:/mnt")
   local mirror=() envargs=()
   mapfile -d '' mirror < <(mirror_args)
